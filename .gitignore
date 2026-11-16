@@ -1,0 +1,22 @@
+# ============================================================
+# p104_pcie_unlock 工程的编译产物
+# ============================================================
+
+# build.sh 的产物目录
+build/
+
+# kbuild 在 kernel/<内核>/ 里留下的中间件
+kernel/*/*.o
+kernel/*/*.ko
+kernel/*/*.mod
+kernel/*/*.mod.c
+kernel/*/.*.cmd
+kernel/*/Module.symvers
+kernel/*/modules.order
+kernel/*/.module-common.o
+kernel/*/*.markers
+kernel/*/*.d
+
+# tools/locate-gate.py 跑出来的缓存
+__pycache__/
+*.pyc
