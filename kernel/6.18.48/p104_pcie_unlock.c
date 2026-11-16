@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  * p104_pcie_unlock.c —— 一个 ko 完成解锁：用 kprobe 拦下驱动自己的「降速决策」，
  *             不改 nvidia.ko 一个字节，不需要重载驱动。

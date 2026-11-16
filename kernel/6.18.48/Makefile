@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-only
 # 只编译 p104_pcie_unlock（一个 ko 搞定：kprobe 拦降速 + 推送 + 守卫）
 obj-m := p104_pcie_unlock.o
 

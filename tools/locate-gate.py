@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
 """locate-gate.py —— 在 nvidia.ko 里定位「驱动把链路降回 Gen1」的那道门
 
 配合 kernel/<内核版本>/p104_pcie_unlock.c 使用。p104_pcie_unlock.c 是在【运行中的内核里】按同一段

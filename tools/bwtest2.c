@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  * bwtest2.c —— H2D/D2H 带宽测试（pageable vs pinned 对照）
  *

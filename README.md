@@ -215,12 +215,14 @@ kprobe 语义这一层跨版本是稳的：`v6.1`、`v6.17`、`v6.18` 的 `arch/
 实码搜的是 `lea-16 .. lea-8`，于是那条「前 4..12 字节里没有 endbr64」的警是**窗口 bug**，
 不是定位算错（`endbr64` 其实在 `lea-6`）。已修正并重编；重挂后这条警不再出现。
 
-> **上面那批数字是在哪份源码上采的**：拆成独立工程之前那份。本工程与它**只差两处字符串**
-> —— `pr_info` 里那句带宽判据从 `bash bin/build.sh && build/bwtest2 …`（上游的构建入口）
-> 改成本工程真实存在的 `./build/bwtest2 …`；另一处是文件头注释里的 `docs/` 路径改成「上游仓库 …」。
-> **功能代码一行没动**，所以那些数字对这份源码同样成立。
-> 代价是 `srcversion` 不同（采数据时那份 `477832FB889EA87BFDE4878`，这份 `BBA2B4CBE0F5BEA2F145929`）——
-> 内存里跑的是哪一份，用 `cat /sys/module/p104_pcie_unlock/srcversion` 一对就知道。
+> **上面那批数字是在哪份源码上采的**：拆成独立工程之前那份（在上游仓库里）。本工程与它的差异
+> **全是注释与字符串，功能代码一行没动** —— `.c` 只有三处：`SPDX-License-Identifier` 从 `GPL-2.0`
+> 写成 `GPL-2.0-only`、文件头注释里「仓库根的 docs/…」改成「上游仓库 docs/…」、`pr_info` 里那句
+> 带宽判据从 `bash bin/build.sh && build/bwtest2 …`（上游的构建入口）换成本工程真实存在的
+> `./build/bwtest2 …`。其余文件只多了 SPDX 行。`diff -u` 就是这三块，可以自己核对。
+> 所以上面那些数字对这份源码同样成立。代价是 `srcversion` 不同（采数据时那份
+> `477832FB889EA87BFDE4878`，这份 `BF1DA8C9860AB06A88EB479`）——
+> 内存里跑的是哪一份，`cat /sys/module/p104_pcie_unlock/srcversion` 一对就知道。
 
 ---
 
@@ -495,3 +497,38 @@ P1XX 还有一个**独立**问题：帧率卡 ~40fps、功耗上不去
 驱动原理与另一条路线的完整数据：上游仓库
 <https://github.com/WJNKAC/nvidia-p104-unlock-gen2-for-linux>（`README.md` 与 `docs/`，
 含「原理-驱动为什么降Gen1」「寄存器参考」「安全纪律」）。本工程只带这条路线需要的那部分。
+
+---
+
+## 许可证
+
+GPL-2.0-only（见 `LICENSE`），每个源文件头上都有对应的 SPDX 行
+（`GPL-2.0-only`；内核 `.c` 原来是 `GPL-2.0`，这里改成不含歧义的写法）。
+
+选 GPL 不是风格问题，是**编译层面被强制的**：本模块引用的内核符号里有一批是
+`EXPORT_SYMBOL_GPL`，`MODULE_LICENSE` 写成非 GPL 时 `modpost` 直接报错、连 `.ko` 都出不来
+（本机 6.18.48 实测，把 `MODULE_LICENSE` 临时改成 `Dual MIT` 之后）：
+
+```
+ERROR: modpost: GPL-incompatible module p104_pcie_unlock.ko uses GPL-only symbol 'register_kprobe'
+ERROR: modpost: GPL-incompatible module p104_pcie_unlock.ko uses GPL-only symbol 'register_kretprobe'
+ERROR: modpost: GPL-incompatible module p104_pcie_unlock.ko uses GPL-only symbol 'unregister_kprobe'
+ERROR: modpost: GPL-incompatible module p104_pcie_unlock.ko uses GPL-only symbol 'unregister_kretprobe'
+ERROR: modpost: GPL-incompatible module p104_pcie_unlock.ko uses GPL-only symbol 'cancel_work_sync'
+ERROR: modpost: GPL-incompatible module p104_pcie_unlock.ko uses GPL-only symbol 'copy_from_kernel_nofault'
+ERROR: modpost: GPL-incompatible module p104_pcie_unlock.ko uses GPL-only symbol '__rcu_read_lock'
+…
+```
+
+顺带对齐一件事：上游仓库里没有 LICENSE 文件（GitHub 上默认＝保留所有权利），
+但模块自己写着 `MODULE_LICENSE("GPL")` —— 这两处本来就矛盾，这里统一成 GPL-2.0-only。
+
+两点要说清楚，我不给法律意见：
+
+- `tools/bwtest2.c`、`tools/minictx.c` 要链接**专有**的 `libcuda`。「GPL 代码 + 专有运行时」
+  这种组合在分发时是有争议的（自己在本机编译自用无碍）。如果要正式分发这两个探针，
+  建议把它们单独标成 `GPL-2.0-only OR MIT` —— 我没这么做，因为它们现在只是本机自测用的脚手架。
+- 本模块不含、不链接、也不修改任何 NVIDIA 代码：它只在**运行时**读 `nvidia.ko` 的 `.text`
+  找那道门。**这算不算 NVIDIA 专有代码的衍生作品，我没有答案。**
+  上游仓库那句提醒在这里同样适用：这不是 NVIDIA 官方支持的做法，可能违反其许可条款 ——
+  风险自负（技术侧的风险见「安全纪律」）。

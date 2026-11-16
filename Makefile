@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-only
 # ============================================================
 # p104_pcie_unlock 工程的顶层 Makefile
 #

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  * minictx.c —— 只创建/销毁 CUDA 上下文，不做任何 DMA
  *
