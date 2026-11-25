@@ -122,15 +122,21 @@
 
 #define NV_VENDOR	0x10de
 
-/* ---------- BAR0 链路寄存器 ---------- */
-#define OFF_XP3G_OVR0	0x8E110
-#define OFF_XP3G_OVR3	0x8E11C
-#define OFF_XP3G_VAL0	0x8E120
-#define OFF_XP3G_VAL3	0x8E12C
-#define OFF_LINKCFG0	0x8C040	/* SPEED[19:18]，bit0 = COMMIT */
-#define OFF_LTSSM	0x8872C	/* 写 6 → 触发 LTSSM 训练 */
-#define OFF_CONFIG	0x8841C	/* 端点声明解锁位 */
-#define OFF_CYA		0x8C2C0	/* bit2 = DIS_G2 */
+/*
+ * ---------- BAR0 链路寄存器 ----------
+ * 配方来自参考项目 p104-unlock-v3（skbskhud）v1.1/v1.2 的 ApplyLiveGroup()，
+ * 是在同一张 P104-100 上实测「秒级把 PCIe 声明从 Gen1 翻到 Gen2、无需复位」的一组。
+ * ★ 旧的 XP3G(0x8E11x) + 置 0x8841C bit11/13/15 那套是复位前置路径的写法，
+ *   live 路径用它永远锁不上（参考项目明确点名：v1.0 把 bit13 写反、从不写 0x2241C）。
+ */
+#define OFF_LTSSM	0x8872C	/* NV_XVE_FUSE_OVERRIDE：写 6 = CHANGE_SPEED_WIDTH */
+#define OFF_PTOP_FS4	0x2241C	/* NV_PTOP_FS4：bit0,7=1 —— live 声明开关（关键） */
+#define OFF_PRIV_MISC1	0x8841C	/* NV_XVE_PRIV_MISC_1：清 bit14:13 = GEN2_DIS */
+#define OFF_CYA0	0x8C2C0	/* NV_XP_PL_CYA_0：清 bit2 */
+#define OFF_CYA1	0x8C300	/* NV_XP_PL_CYA_1：清 bit4 */
+#define OFF_LINKCFG0	0x8C040	/* NV_XP_PL_LINK_CONFIG_0：SPEED[19:18]；bit31/29 宽度 arm */
+#define OFF_LCTRL2	0x8C1C0	/* NV_XP_PL_LCTRL_2：[19:16]=2 目标速率 Gen2 */
+#define OFF_VSEC_HIER	0x88610	/* NV_XVE_VSEC_HIERARCHY：置 bit0、清 bit12 */
 #define BAR0_MAP_LEN	0x100000	/* 要碰的寄存器都在 0x90000 以内 */
 
 /*
@@ -172,6 +178,29 @@ static const u8 sig_patched[32] = {
 #define SIG_DISP_TOTAL	36	/* 签名起点 + 36 + disp32 = return 点 */
 #define HIT_CAP		4
 
+/*
+ * ---------- live 写组 ----------
+ * 与参考项目 p104-unlock-v3 v1.1/v1.2 的 LIVE_GROUP 逐字一致（★ 顺序不能改）。
+ * 每项：(偏移, 掩码, 目标值, 名字)；按 (old & ~mask) | (value & mask) 读-改-写。
+ * 这 8 步会把 PCIe 声明实时从 Gen1(0x02) 翻到 Gen2(0x06)，无需复位。
+ */
+static const struct reg_op {
+	u32 off;
+	u32 mask;
+	u32 val;
+	const char *name;
+} live_group[] = {
+	{ 0x8872C, 0x0000000Fu, 0x00000006u, "FUSE_OVERRIDE=6 (CHANGE_SPEED_WIDTH)" },
+	{ 0x2241C, 0x00000081u, 0x00000081u, "PTOP_FS4 bits0,7=1（live 声明开关）" },
+	{ 0x8841C, 0x00006000u, 0x00000000u, "清 PRIV_MISC_1 bits14:13 (GEN2_DIS=0)" },
+	{ 0x8C2C0, 0x00000004u, 0x00000000u, "CYA_0 bit2=0" },
+	{ 0x8C300, 0x00000010u, 0x00000000u, "CYA_1 bit4=0" },
+	{ 0x8C040, 0x000C0000u, 0x00040000u, "LINK_CONFIG_0 SPEED[19:18]=1 (5GT/s)" },
+	{ 0x8C1C0, 0x000F0000u, 0x00020000u, "LCTRL_2[19:16]=2 (5GT/s)" },
+	{ 0x88610, 0x00001001u, 0x00000001u, "VSEC_HIER bit0=1, bit12=0" },
+};
+#define LIVE_GROUP_N	ARRAY_SIZE(live_group)
+
 /* ============================================================
  * 1. 变量
  * ============================================================ */
@@ -185,8 +214,6 @@ static int push_at_probe = 1;		/* 每次 nv_pci_probe 返回都推一次 */
 MODULE_PARM_DESC(push_at_probe, "1=每次 nv_pci_probe 返回都推一次（默认）");
 static bool guard_enabled = true;	/* 守卫兜底；hook 正常时它应当零动作 */
 MODULE_PARM_DESC(guard_enabled, "守卫兜底开关，默认开；hook 正常时它应当一次都不动手");
-static bool fast_write_at_probe = true;	/* probe 返回瞬间直接写 SPEED（不睡眠） */
-MODULE_PARM_DESC(fast_write_at_probe, "1=在 probe 返回的原子上下文里直接写 SPEED/LTSSM（默认）；0=只走 workqueue");
 static int log_first = 5;		/* 前 N 次拦截打日志，其余只计数 */
 MODULE_PARM_DESC(log_first, "前 N 次拦截/升级打日志，其余只累加计数，默认 5");
 
@@ -228,13 +255,13 @@ static unsigned long res_lea, res_cmp, res_ret;
 
 /* 计数器 */
 static unsigned int cnt_calls, cnt_blocked, cnt_upgraded;
-static unsigned int cnt_pushes, cnt_retrains, cnt_speed_backs, cnt_scan_faults;
+static unsigned int cnt_pushes, cnt_retrains, cnt_scan_faults;
+static unsigned int cnt_decl_replays;		/* 守卫检测到声明丢失后重放 live 写组的次数 */
 
 module_param(gate_mode, int, 0444);
 module_param(push_at_load, int, 0444);
 module_param(push_at_probe, int, 0444);
 module_param(guard_enabled, bool, 0644);
-module_param(fast_write_at_probe, bool, 0644);
 module_param(log_first, int, 0644);
 module_param(gate_addr, ulong, 0444);
 module_param(scan_back_mb, int, 0444);
@@ -257,8 +284,8 @@ module_param(cnt_blocked, uint, 0444);
 module_param(cnt_upgraded, uint, 0444);
 module_param(cnt_pushes, uint, 0444);
 module_param(cnt_retrains, uint, 0444);
-module_param(cnt_speed_backs, uint, 0444);
 module_param(cnt_scan_faults, uint, 0444);
+module_param(cnt_decl_replays, uint, 0444);
 
 /* 内部状态 */
 static unsigned int tgt_ids[8];
@@ -266,9 +293,8 @@ static int n_tgt_ids;
 static int bdf_domain, bdf_bus, bdf_slot;
 static bool bdf_given;
 
+static u16 target_device_id;			/* 活体检查用：目标卡的 device id */
 static struct pci_dev *target_dev;		/* 模块存活期间一直持有一份引用 */
-static void __iomem *bar_pre;			/* 预映射 BAR0，供 probe 返回瞬间用 */
-static resource_size_t bar_pre_phys;		/* bar_pre 对应的物理基址，写之前必须比对 */
 
 static struct kprobe kp_gate;
 static struct kretprobe kr_probe;
@@ -283,7 +309,6 @@ static bool push_pending;
 static int guard_left, guard_ticks, guard_stats_rounds;
 static int retrain_stage, low_streak;
 static unsigned long jif_last_try, jif_last_speed, jif_stage_start;
-static bool bad_read_logged;
 static int ref_baseline = -1;
 
 /* ============================================================
@@ -485,38 +510,102 @@ static bool gpu_busy(void)
 	return refs > ref_baseline;
 }
 
-/* ---------- BAR0 读写与「铁律 3」双重校验 ---------- */
+/* ---------- BAR0 读写：统一安全入口 ---------- */
 
-static bool linkcfg0_writable(u32 v, const char *who)
+/*
+ * 活体检查：卡还在总线上吗？
+ * 参考项目的铁律（2026-10-29 教训）：必须先确认「卡还在不在」再去读 BAR0 ——
+ * 掉卡后读 BAR0 会挂死。内核里等价做法是读配置空间的 vendor/device。
+ */
+static bool dev_alive(void)
 {
-	if (v == 0xFFFFFFFFu) {
-		if (!bad_read_logged) {
-			pr_warn("p104_pcie_unlock: [%s] LINKCFG0 读到 0xffffffff，跳过本轮\n", who);
-			bad_read_logged = true;
-		}
+	u16 vid = 0, did = 0;
+
+	if (!target_dev)
+		return false;
+	if (pci_read_config_word(target_dev, PCI_VENDOR_ID, &vid))
+		return false;
+	if (pci_read_config_word(target_dev, PCI_DEVICE_ID, &did))
+		return false;
+	return vid == NV_VENDOR && did == target_device_id;
+}
+
+/*
+ * 0x8C040 写值合法性：bit31 与 bit29 必须【恰好一个】为 1。
+ * 参考项目实测：bit31=0 且 bit29=0 掉卡 2/2；bit31=1 且 bit29=1 掉卡 1/1。
+ * 普通速度更新只会动 SPEED[19:18]、保留 bit31/bit29，所以天然合法；
+ * 这道闸是拦住未来可能的误写（尤其宽度 arm 路径）。
+ */
+static bool linkcfg0_legal(u32 v)
+{
+	return !!(v & 0x80000000u) != !!(v & 0x20000000u);
+}
+
+/*
+ * BAR0 读-改-写：统一安全入口。
+ *   · 写前活体检查（掉卡后读 BAR0 会挂死，必须先确认卡在）
+ *   · 白名单：只允许写 live_group 里那 8 个偏移，其它一律拒绝
+ *   · 0x8C040 过 linkcfg0_legal 闸（bit31/bit29 不能同时为 0 或同时为 1）
+ *   · 写后 20ms 回读校验，不一致只告警不重试（避免和驱动打架）
+ * 返回 true = 已是目标状态或写入并回读一致。
+ */
+static bool rmw_reg(void __iomem *bar, u32 off, u32 mask, u32 val, const char *who)
+{
+	u32 old, nv, rb;
+	int i;
+	bool whitelisted = false;
+
+	for (i = 0; i < (int)LIVE_GROUP_N; i++)
+		if (live_group[i].off == off)
+			whitelisted = true;
+	if (!whitelisted) {
+		pr_warn("p104_pcie_unlock: [%s] 拒绝写非白名单寄存器 0x%06x\n", who, off);
 		return false;
 	}
-	if (v & 1u) {
-		pr_warn_ratelimited("p104_pcie_unlock: [%s] LINKCFG0 bit0(COMMIT)=1，拒绝写回（%08x）\n", who, v);
+
+	if (!dev_alive()) {
+		pr_warn("p104_pcie_unlock: [%s] 写 0x%06x 前活体检查失败（卡不在总线上）—— 中止\n",
+			who, off);
 		return false;
 	}
-	bad_read_logged = false;
+
+	old = readl(bar + off);
+	if (old == 0xFFFFFFFFu) {
+		pr_warn("p104_pcie_unlock: [%s] 0x%06x 读到 0xffffffff（链路可能已断）—— 中止\n",
+			who, off);
+		return false;
+	}
+
+	nv = (old & ~mask) | (val & mask);
+	if (off == OFF_LINKCFG0 && !linkcfg0_legal(nv)) {
+		pr_warn("p104_pcie_unlock: [%s] 拒绝写非法 0x8C040 值 %08x"
+			"（bit31=0&bit29=0 实测掉卡 2/2；bit31=1&bit29=1 掉卡 1/1）\n", who, nv);
+		return false;
+	}
+	if (nv == old)
+		return true;
+
+	writel(nv, bar + off);
+	msleep(20);			/* 参考项目：写后等 20ms 再回读校验 */
+	rb = readl(bar + off);
+	if (rb != nv) {
+		pr_warn("p104_pcie_unlock: [%s] 0x%06x 回读不一致：期望 %08x 实际 %08x"
+			"（可能被硬件忽略）\n", who, off, nv, rb);
+		return false;
+	}
 	return true;
 }
 
-/* SPEED[19:18]=1（Pascal 编码：1=5GT/s，2=2.5GT/s）；绝不碰 bit0(COMMIT) */
-static void write_speed1(void __iomem *bar, const char *who)
+/* 施加完整 live 写组（8 步，顺序固定）。返回是否全部成功。 */
+static bool apply_live_group(void __iomem *bar, const char *who)
 {
-	u32 v = readl(bar + OFF_LINKCFG0);
-	u32 want;
+	bool ok = true;
+	unsigned int i;
 
-	if (!linkcfg0_writable(v, who))
-		return;
-	if (((v >> 18) & 0x3u) == 1u)
-		return;
-	want = (v & ~0x000C0000u) | (1u << 18);
-	writel(want, bar + OFF_LINKCFG0);
-	pr_info("p104_pcie_unlock: [%s] SPEED 按回 1（%08x -> %08x）\n", who, v, want);
+	for (i = 0; i < LIVE_GROUP_N; i++)
+		ok &= rmw_reg(bar, live_group[i].off, live_group[i].mask,
+			      live_group[i].val, who);
+	return ok;
 }
 
 /* 只看 LNKSTA[3:0]。铁律 1：nvidia-smi 的 PCIe 字段是驱动缓存，不可信 */
@@ -807,8 +896,9 @@ static void push_fn(struct work_struct *w)
 {
 	struct pci_dev *gpu, *up;
 	void __iomem *bar;
-	u32 v, lk;
 	u16 st = 0, before = 0;
+	u32 cap2;
+	bool latched;
 	int i, sp;
 
 	push_pending = false;
@@ -829,27 +919,36 @@ static void push_fn(struct work_struct *w)
 	sp = cur_speed(gpu);
 	if (pcie_capability_read_word(gpu, PCI_EXP_LNKSTA, &before))
 		before = 0;
-	lk = readl(bar + OFF_LINKCFG0);
-	pr_info("p104_pcie_unlock: [push] 起始 LNKSTA=%04x（%s）LINKCFG0=%08x CONFIG=%08x CYA=%08x\n",
-		before, sp >= PCI_EXP_LNKSTA_CLS_5_0GB ? "Gen2" : "Gen1", lk,
-		readl(bar + OFF_CONFIG), readl(bar + OFF_CYA));
+	pr_info("p104_pcie_unlock: [push] 起始 LNKSTA=%04x（%s）\n",
+		before, sp >= PCI_EXP_LNKSTA_CLS_5_0GB ? "Gen2" : "Gen1");
 
-	/* ① 解锁端点声明 */
-	writel(0x00000001, bar + OFF_XP3G_OVR0);
-	writel(0x00000004, bar + OFF_XP3G_OVR3);
-	writel(0x00000000, bar + OFF_XP3G_VAL0);
-	writel(0x00200000, bar + OFF_XP3G_VAL3);
-	v = readl(bar + OFF_CONFIG);
-	writel(v | (1u << 11) | (1u << 13) | (1u << 15), bar + OFF_CONFIG);
-	writel(readl(bar + OFF_CYA) & ~(1u << 2), bar + OFF_CYA);	/* 清 DIS_G2 */
+	/*
+	 * ① 施加 live 写组（8 步，顺序固定）—— 把端点声明实时从 Gen1 翻到 Gen2。
+	 *    这是参考项目实测「秒级生效、无需复位」的主路径。
+	 *    旧的 XP3G(0x8E11x) + 置 0x8841C bit11/13/15 那套是复位前置写法，live 路径锁不上。
+	 */
+	if (!apply_live_group(bar, "push"))
+		pr_warn("p104_pcie_unlock: [push] live 写组有一步未落地（见上方回读告警），继续观察\n");
 
-	/* ② SPEED=1，绝不写 COMMIT */
-	write_speed1(bar, "push");
+	/* ② 等 live 声明锁存：LNKCAP2[2:1] 应变成 bits{1,2}=0x6（Gen2 声明） */
+	latched = false;
+	for (i = 0; i < 20; i++) {
+		msleep(100);
+		/* LNKCAP2 在 PCIe 能力结构 +0x2C；pcie_capability_read_* 的 off 就是相对能力结构 */
+		if (pcie_capability_read_dword(gpu, 0x2C, &cap2))
+			cap2 = 0;
+		if ((cap2 & 0x6u) == 0x6u) {
+			latched = true;
+			pr_info("p104_pcie_unlock: [push] live 声明已锁存为 Gen2（LNKCAP2=%08x，第 %d 次轮询）\n",
+				cap2, i + 1);
+			break;
+		}
+	}
+	if (!latched)
+		pr_warn("p104_pcie_unlock: [push] live 声明 2s 内未锁存为 Gen2（LNKCAP2 不含 Gen2 位）\n");
 
-	/* ③ 触发 LTSSM 训练 */
+	/* ③ 触发 LTSSM 训练（写组第 1 步已写过 0x8872C=6，这里按参考项目再确认一次） */
 	writel(0x00000006, bar + OFF_LTSSM);
-	pr_info("p104_pcie_unlock: [push] 写完 CONFIG=%08x CYA=%08x LINKCFG0=%08x\n",
-		readl(bar + OFF_CONFIG), readl(bar + OFF_CYA), readl(bar + OFF_LINKCFG0));
 	iounmap(bar);
 
 	msleep(50);		/* 训练启动需要一点时间；立刻 Retrain 会打断它 */
@@ -926,9 +1025,9 @@ static void guard_fn(struct work_struct *w)
 {
 	struct pci_dev *gpu;
 	void __iomem *bar;
-	u32 lk;
+	u32 cap2 = 0;
 	u16 st = 0;
-	bool low;
+	bool low, decl_ok;
 
 	if (stopping || !guard_enabled)
 		return;
@@ -942,8 +1041,8 @@ static void guard_fn(struct work_struct *w)
 		(stats_every_secs * 1000) / guard_period_ms : 0;
 	guard_ticks++;
 	if (guard_stats_rounds > 0 && (guard_ticks % guard_stats_rounds) == 0)
-		pr_info("p104_pcie_unlock: [统计] 白名单调用 %u / 拦下 %u / 推送 %u / 重训 %u / 按回 SPEED %u\n",
-			cnt_calls, cnt_blocked, cnt_pushes, cnt_retrains, cnt_speed_backs);
+		pr_info("p104_pcie_unlock: [统计] 白名单调用 %u / 拦下 %u / 推送 %u / 重训 %u / 重放声明 %u\n",
+			cnt_calls, cnt_blocked, cnt_pushes, cnt_retrains, cnt_decl_replays);
 
 	gpu = find_target(false);
 	if (!gpu)
@@ -953,25 +1052,21 @@ static void guard_fn(struct work_struct *w)
 	if (!bar)
 		goto out;
 
-	lk = readl(bar + OFF_LINKCFG0);
-	if (lk == 0xFFFFFFFFu) {
-		if (!bad_read_logged) {
-			pr_warn("p104_pcie_unlock: [guard] LINKCFG0 读到 0xffffffff，本轮跳过\n");
-			bad_read_logged = true;
+	/*
+	 * ① 先看【声明】还在不在 —— 这是根。参考项目机理：声明（LNKCAP2 含 Gen2）
+	 *    一丢，单写 SPEED 是无效的，必须重放整个 live 写组把声明重新翻到 Gen2。
+	 *    旧版守卫只按回 SPEED，声明没解锁时怎么按都上不去（锁不上的根因之一）。
+	 */
+	decl_ok = true;
+	if (!pcie_capability_read_dword(gpu, 0x2C, &cap2))
+		decl_ok = ((cap2 & 0x6u) == 0x6u);
+	if (!decl_ok) {
+		if (apply_live_group(bar, "guard-声明丢失")) {
+			cnt_decl_replays++;
+			pr_info_ratelimited("p104_pcie_unlock: [guard] 声明丢失（LNKCAP2=%08x）→ 重放 live 写组（第 %u 次）\n",
+					    cap2, cnt_decl_replays);
+			jif_last_speed = jiffies;	/* 写组含 SPEED，重置 settle 计时 */
 		}
-		goto unmap;
-	}
-	bad_read_logged = false;
-
-	/* ① SPEED 按回（小 MMIO 写，无副作用，可以每轮做） */
-	if ((lk & 1u) == 0 && ((lk >> 18) & 0x3u) != 1u) {
-		writel((lk & ~0x000C0000u) | (1u << 18), bar + OFF_LINKCFG0);
-		jif_last_speed = jiffies;
-		cnt_speed_backs++;
-		pr_info_ratelimited("p104_pcie_unlock: [guard] SPEED 按回 1（第 %u 次，原 %08x）\n",
-				    cnt_speed_backs, lk);
-	} else if (lk & 1u) {
-		pr_warn_ratelimited("p104_pcie_unlock: [guard] LINKCFG0 bit0(COMMIT)=1，拒绝写回（%08x）\n", lk);
 	}
 
 	/* ② 只有「稳态低」才考虑重训 */
@@ -1031,8 +1126,8 @@ out:
 	if (stopping)
 		return;
 	if (guard_rounds > 0 && guard_left <= 0) {
-		pr_info("p104_pcie_unlock: 守卫结束（%d 轮）：按回 SPEED %u 次，重训 %u 次\n",
-			guard_rounds, cnt_speed_backs, cnt_retrains);
+		pr_info("p104_pcie_unlock: 守卫结束（%d 轮）：重训 %u 次，重放声明 %u 次\n",
+			guard_rounds, cnt_retrains, cnt_decl_replays);
 		return;
 	}
 	schedule_delayed_work(&work_guard, msecs_to_jiffies(guard_period_ms));
@@ -1094,28 +1189,17 @@ static int probe_entry_handler(struct kretprobe_instance *ri, struct pt_regs *re
 static int probe_return_handler(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
 	/*
-	 * 极快路径：SPEED 要在 probe 返回的窗口里就位，走 workqueue 会晚几个 tick。
-	 * 这里运行在原子上下文，只能 writel，绝不能睡眠（早先直接在这里做全套曾触发
-	 * BUG: scheduling while atomic）。
+	 * probe 返回时只负责「调度」一次完整推送，绝不在原子上下文写寄存器。
 	 *
-	 * ★ 先确认 BAR0 还在当初映射的那个物理地址上：unbind/bind 或资源重分配后
-	 *   BAR 会变，拿着旧映射写就是写别人的 BAR。对不上就放弃快路径，
-	 *   让 workqueue 用新读出来的 pci_resource_start() 做。
+	 * 原因（参考项目机理）：旧版在这里只写 SPEED=1 + LTSSM=6，但【声明没解锁】
+	 * （PTOP_FS4 / GEN2_DIS 没动）时单写 SPEED 是无效的 —— 这正是旧模块锁不上的
+	 * 原因之一。真正的解锁靠 live 写组（8 步声明开关），而 rmw_reg 要做活体检查
+	 * + 写后 20ms 回读，绝不能在原子上下文（会 scheduling while atomic）。
+	 * 所以这里统一交给 workqueue 跑完整 live 写组（push_fn 每次现 ioremap，
+	 * 用当下读到的 pci_resource_start()，天然规避 BAR 被移动的问题）。
 	 */
-	if (bar_pre && fast_write_at_probe &&
-	    pci_resource_start(target_dev, 0) == bar_pre_phys) {
-		u32 v = readl(bar_pre + OFF_LINKCFG0);
-
-		if (linkcfg0_writable(v, "probe-fast")) {
-			if (((v >> 18) & 0x3u) != 1u) {
-				writel((v & ~0x000C0000u) | (1u << 18), bar_pre + OFF_LINKCFG0);
-				writel(0x00000006, bar_pre + OFF_LTSSM);
-				pr_info("p104_pcie_unlock: [probe-fast] SPEED=1 + 0x8872C=6（原 %08x）\n", v);
-			}
-		} else {
-			pr_warn("p104_pcie_unlock: [probe-fast] LINKCFG0=%08x 不可信，交给 workqueue\n", v);
-		}
-	}
+	(void)ri;
+	(void)regs;
 
 	if (push_at_probe)
 		schedule_push("nv_pci_probe 返回");
@@ -1316,6 +1400,8 @@ static int __init p104_pcie_unlock_init(void)
 	if (!target_dev)
 		return -ENODEV;
 
+	target_device_id = target_dev->device;	/* 活体检查（dev_alive）比对用 */
+
 	/* 6.18 的 struct resource 只有 start/end，没有 len；用 end-start+1 */
 	bar0_start = (u64)target_dev->resource[0].start;
 	bar0_len = bar0_start ? (u64)target_dev->resource[0].end - bar0_start + 1 : 0;
@@ -1336,16 +1422,6 @@ static int __init p104_pcie_unlock_init(void)
 	INIT_DELAYED_WORK(&work_guard, guard_fn);
 
 	/* guard_stats_rounds 由 guard_fn 每轮现算，所以运行时改参数有用 */
-
-	/*
-	 * 预映射 BAR0：probe 返回瞬间的极快路径要在原子上下文里用，那时不能 ioremap。
-	 * ★ 同时记下映射对应的物理基址：如果之后 BAR 被移动（unbind/bind、
-	 *   SR-IOV 重分配），拿旧映射写就等于写别人的 BAR —— 必须比对。
-	 */
-	bar_pre_phys = pci_resource_start(target_dev, 0);
-	bar_pre = ioremap(bar_pre_phys, BAR0_MAP_LEN);
-	if (!bar_pre)
-		pr_warn("p104_pcie_unlock: 预映射 BAR0 失败 —— 极快路径不可用，只走 workqueue\n");
 
 	ret = read_nvidia_refcnt();
 	if (ret >= 0) {
@@ -1386,7 +1462,7 @@ static int __init p104_pcie_unlock_init(void)
 		nvidia_present() ? "已加载" : "还没加载，加载时会自动挂");
 
 	pr_info("p104_pcie_unlock: 就绪。判据只看 LNKSTA —— nvidia-smi 的 PCIe 字段是驱动缓存\n");
-	pr_info("p104_pcie_unlock: 运行时数字：cat /sys/module/%s/parameters/{res_lea,res_cmp,res_ret,cnt_calls,cnt_blocked,cnt_pushes,cnt_retrains,cnt_speed_backs}\n",
+	pr_info("p104_pcie_unlock: 运行时数字：cat /sys/module/%s/parameters/{res_lea,res_cmp,res_ret,cnt_calls,cnt_blocked,cnt_pushes,cnt_retrains,cnt_decl_replays}\n",
 		KBUILD_MODNAME);
 	pr_info("p104_pcie_unlock: 带宽判据：./build/bwtest2 512 15 | grep pinned"
 		"（Gen2 应约 1.56 / 1.71 GB/s；没编过就先 bash build.sh）\n");
@@ -1399,16 +1475,12 @@ static void __exit p104_pcie_unlock_exit(void)
 	unregister_module_notifier(&p104_pcie_unlock_nb);
 	disarm_all();
 
-	if (bar_pre) {
-		iounmap(bar_pre);
-		bar_pre = NULL;
-	}
 	if (target_dev) {
 		pci_dev_put(target_dev);
 		target_dev = NULL;
 	}
-	pr_info("p104_pcie_unlock: 已卸载：白名单调用 %u / 拦下 %u / 推送 %u / 重训 %u / 按回 SPEED %u\n",
-		cnt_calls, cnt_blocked, cnt_pushes, cnt_retrains, cnt_speed_backs);
+	pr_info("p104_pcie_unlock: 已卸载：白名单调用 %u / 拦下 %u / 推送 %u / 重训 %u / 重放声明 %u\n",
+		cnt_calls, cnt_blocked, cnt_pushes, cnt_retrains, cnt_decl_replays);
 	pr_info("p104_pcie_unlock: 卸载后驱动会重新在每次 cuInit 把链路降回 Gen1（文件里的 2 字节补丁不受影响）\n");
 }
 

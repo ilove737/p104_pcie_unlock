@@ -20,3 +20,6 @@ kernel/*/*.d
 # tools/locate-gate.py 跑出来的缓存
 __pycache__/
 *.pyc
+
+# 参考项目（第三方资料，只读参照用，不进本仓库）
+p104-unlock-v3-main/
