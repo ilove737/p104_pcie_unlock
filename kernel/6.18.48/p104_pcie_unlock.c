@@ -139,6 +139,15 @@
 #define OFF_VSEC_HIER	0x88610	/* NV_XVE_VSEC_HIERARCHY：置 bit0、清 bit12 */
 #define BAR0_MAP_LEN	0x100000	/* 要碰的寄存器都在 0x90000 以内 */
 
+/* ---------- 宽度声明 x16（0x8C040 bit31）----------
+ * 配方来自参考项目 p104-unlock-v3 的 width_arm()。★ 只在 Gen2 已达成后调用。
+ *   LINKCFG0_SAFE = 0x8C040 工厂安全整字（bit31=0, bit29=1, SPEED=2.5GT）—— 回退用
+ *   WIDTH_ARM     = bit31 —— arm/commit 位
+ * 铁律：撤销宽度【绝不用掩码单 bit 清 bit31】（会写出 bit31=0 & bit29=0 → 掉卡），
+ *       必须整字写回 LINKCFG0_SAFE。 */
+#define LINKCFG0_SAFE	0x20085800u
+#define WIDTH_ARM	0x80000000u
+
 /*
  * 32 字节指令签名：从 lea 起，到 ja 的 opcode 止（disp32 紧随签名之后）。
  * 580.178.04 与 580.119.02 实测一致，且各自在 .text 内唯一命中。
@@ -249,6 +258,9 @@ MODULE_PARM_DESC(allow_busy_retrain, "1=GPU 被占用时也允许重训（默认
 static int stats_every_secs;		/* 0 = 不打周期统计（默认安静） */
 MODULE_PARM_DESC(stats_every_secs,
 		 "每 N 秒打一行 [统计]，默认 0=不打；运行时写这个参数下一轮守卫即生效");
+static bool width_x16;			/* Gen2 达成后 arm 宽度声明 x16（默认关） */
+MODULE_PARM_DESC(width_x16,
+		 "1=Gen2 达成后 arm 0x8C040 bit31 宽度声明 x16（默认 0=不动宽度）；需硬件原生支持 16 lane 才可能物理 x16");
 
 /* 定位结果（insmod 后可从 /sys/module/p104_pcie_unlock/parameters/ 读出来核对） */
 static unsigned long res_lea, res_cmp, res_ret;
@@ -257,6 +269,7 @@ static unsigned long res_lea, res_cmp, res_ret;
 static unsigned int cnt_calls, cnt_blocked, cnt_upgraded;
 static unsigned int cnt_pushes, cnt_retrains, cnt_scan_faults;
 static unsigned int cnt_decl_replays;		/* 守卫检测到声明丢失后重放 live 写组的次数 */
+static unsigned int cnt_width_arm_ok, cnt_width_arm_fail;	/* 宽度声明 x16 成功/回退次数 */
 
 module_param(gate_mode, int, 0444);
 module_param(push_at_load, int, 0444);
@@ -276,6 +289,7 @@ module_param(stage_gap_ms, int, 0644);
 module_param(speed_settle_ms, int, 0644);
 module_param(allow_busy_retrain, int, 0644);
 module_param(stats_every_secs, int, 0644);
+module_param(width_x16, bool, 0644);
 module_param(res_lea, ulong, 0444);
 module_param(res_cmp, ulong, 0444);
 module_param(res_ret, ulong, 0444);
@@ -286,6 +300,8 @@ module_param(cnt_pushes, uint, 0444);
 module_param(cnt_retrains, uint, 0444);
 module_param(cnt_scan_faults, uint, 0444);
 module_param(cnt_decl_replays, uint, 0444);
+module_param(cnt_width_arm_ok, uint, 0444);
+module_param(cnt_width_arm_fail, uint, 0444);
 
 /* 内部状态 */
 static unsigned int tgt_ids[8];
@@ -606,6 +622,59 @@ static bool apply_live_group(void __iomem *bar, const char *who)
 		ok &= rmw_reg(bar, live_group[i].off, live_group[i].mask,
 			      live_group[i].val, who);
 	return ok;
+}
+
+/* 读 LnkCap 的 maxwidth（PCIe 能力 +0x0C 的 bits[9:4]）。失败返回 -1。 */
+static int lncap_maxwidth(struct pci_dev *gpu)
+{
+	u32 lc = 0;
+
+	if (pcie_capability_read_dword(gpu, 0x0C, &lc))
+		return -1;
+	return (int)((lc >> 4) & 0x3Fu);
+}
+
+/*
+ * 宽度声明 x16：arm 0x8C040 bit31，等 LnkCap maxwidth 变 16。
+ * ★ 只在 Gen2 已达成后调用（参考项目 width_arm 的前置）。失败则整字回退安全值。
+ * 返回 true = 声明已生效（maxwidth=16）。
+ */
+static bool width_arm(struct pci_dev *gpu, void __iomem *bar)
+{
+	int mw;
+	int i;
+
+	/* 已 arm 且已生效就不重复写 */
+	mw = lncap_maxwidth(gpu);
+	if (mw == 16 && (readl(bar + OFF_LINKCFG0) & WIDTH_ARM)) {
+		pr_info("p104_pcie_unlock: [width] 宽度声明 x16 已是生效状态（LnkCap maxwidth=x16）\n");
+		return true;
+	}
+
+	/* arm：清 bits31:27 再置 bit31（mask=0xF8000000, val=WIDTH_ARM）。
+	 * rmw_reg 内部会过 linkcfg0_legal 闸 + 活体检查 + 回读校验。 */
+	if (!rmw_reg(bar, OFF_LINKCFG0, 0xF8000000u, WIDTH_ARM, "width-arm"))
+		goto fail;
+
+	/* 等 LnkCap maxwidth 变 16（参考项目 observe 1.5s） */
+	for (i = 0; i < 15; i++) {
+		msleep(100);
+		mw = lncap_maxwidth(gpu);
+		if (mw == 16) {
+			cnt_width_arm_ok++;
+			pr_info("p104_pcie_unlock: [width] ★ 宽度声明 x16 已生效（LnkCap maxwidth=x16，第 %d 次轮询）\n",
+				i + 1);
+			return true;
+		}
+	}
+
+fail:
+	/* 整字回退安全值（★ 绝不用掩码单 bit 清 bit31 —— 会掉卡） */
+	cnt_width_arm_fail++;
+	pr_warn("p104_pcie_unlock: [width] 宽度声明未生效（LnkCap maxwidth=x%d）—— 整字回退 0x8C040=%08x（不影响 Gen2）\n",
+		mw < 0 ? 0 : mw, LINKCFG0_SAFE);
+	rmw_reg(bar, OFF_LINKCFG0, 0xFFFFFFFFu, LINKCFG0_SAFE, "width-回退");
+	return false;
 }
 
 /* 只看 LNKSTA[3:0]。铁律 1：nvidia-smi 的 PCIe 字段是驱动缓存，不可信 */
@@ -995,6 +1064,10 @@ static void push_fn(struct work_struct *w)
 	}
 	cnt_pushes++;
 
+	/* ⑤b Gen2 已达成 → 按需 arm 宽度声明 x16（★ 必须在 Gen2 之后；失败自动整字回退） */
+	if (width_x16 && sp >= PCI_EXP_LNKSTA_CLS_5_0GB)
+		(void)width_arm(gpu, bar);
+
 	/* ⑥ 起守卫 */
 	retrain_stage = 0;
 	low_streak = 0;
@@ -1041,8 +1114,9 @@ static void guard_fn(struct work_struct *w)
 		(stats_every_secs * 1000) / guard_period_ms : 0;
 	guard_ticks++;
 	if (guard_stats_rounds > 0 && (guard_ticks % guard_stats_rounds) == 0)
-		pr_info("p104_pcie_unlock: [统计] 白名单调用 %u / 拦下 %u / 推送 %u / 重训 %u / 重放声明 %u\n",
-			cnt_calls, cnt_blocked, cnt_pushes, cnt_retrains, cnt_decl_replays);
+		pr_info("p104_pcie_unlock: [统计] 白名单调用 %u / 拦下 %u / 推送 %u / 重训 %u / 重放声明 %u / 宽度x16 成功 %u 失败 %u\n",
+			cnt_calls, cnt_blocked, cnt_pushes, cnt_retrains, cnt_decl_replays,
+			cnt_width_arm_ok, cnt_width_arm_fail);
 
 	gpu = find_target(false);
 	if (!gpu)
@@ -1067,6 +1141,18 @@ static void guard_fn(struct work_struct *w)
 					    cap2, cnt_decl_replays);
 			jif_last_speed = jiffies;	/* 写组含 SPEED，重置 settle 计时 */
 		}
+	}
+
+	/* ①b 声明在、开了 width_x16、但宽度声明 bit31 被驱动改回 → 重新 arm。
+	 * ★ 只在链路已是 Gen2 时做（width_arm 的前置）。硬件原生支持 16 lane 时
+	 *   这里会把物理宽度重新训回 x16。 */
+	if (width_x16 && decl_ok) {
+		u16 wst = 0;
+
+		if (!pcie_capability_read_word(gpu, PCI_EXP_LNKSTA, &wst) &&
+		    (wst & PCI_EXP_LNKSTA_CLS) >= PCI_EXP_LNKSTA_CLS_5_0GB &&
+		    !(readl(bar + OFF_LINKCFG0) & WIDTH_ARM))
+			(void)width_arm(gpu, bar);
 	}
 
 	/* ② 只有「稳态低」才考虑重训 */
@@ -1462,7 +1548,7 @@ static int __init p104_pcie_unlock_init(void)
 		nvidia_present() ? "已加载" : "还没加载，加载时会自动挂");
 
 	pr_info("p104_pcie_unlock: 就绪。判据只看 LNKSTA —— nvidia-smi 的 PCIe 字段是驱动缓存\n");
-	pr_info("p104_pcie_unlock: 运行时数字：cat /sys/module/%s/parameters/{res_lea,res_cmp,res_ret,cnt_calls,cnt_blocked,cnt_pushes,cnt_retrains,cnt_decl_replays}\n",
+	pr_info("p104_pcie_unlock: 运行时数字：cat /sys/module/%s/parameters/{res_lea,res_cmp,res_ret,cnt_calls,cnt_blocked,cnt_pushes,cnt_retrains,cnt_decl_replays,cnt_width_arm_ok,cnt_width_arm_fail}\n",
 		KBUILD_MODNAME);
 	pr_info("p104_pcie_unlock: 带宽判据：./build/bwtest2 512 15 | grep pinned"
 		"（Gen2 应约 1.56 / 1.71 GB/s；没编过就先 bash build.sh）\n");
@@ -1479,8 +1565,9 @@ static void __exit p104_pcie_unlock_exit(void)
 		pci_dev_put(target_dev);
 		target_dev = NULL;
 	}
-	pr_info("p104_pcie_unlock: 已卸载：白名单调用 %u / 拦下 %u / 推送 %u / 重训 %u / 重放声明 %u\n",
-		cnt_calls, cnt_blocked, cnt_pushes, cnt_retrains, cnt_decl_replays);
+	pr_info("p104_pcie_unlock: 已卸载：白名单调用 %u / 拦下 %u / 推送 %u / 重训 %u / 重放声明 %u / 宽度x16 成功 %u 失败 %u\n",
+		cnt_calls, cnt_blocked, cnt_pushes, cnt_retrains, cnt_decl_replays,
+		cnt_width_arm_ok, cnt_width_arm_fail);
 	pr_info("p104_pcie_unlock: 卸载后驱动会重新在每次 cuInit 把链路降回 Gen1（文件里的 2 字节补丁不受影响）\n");
 }
 
