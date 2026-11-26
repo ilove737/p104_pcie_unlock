@@ -647,7 +647,18 @@ static bool width_arm(struct pci_dev *gpu, void __iomem *bar)
 	int mw;
 	int i;
 
-	/* 已 arm 且已生效就不重复写 */
+	/*
+	 * ★ 活体检查必须最先做：push_fn 从 ioremap 到这里隔了多处 msleep（速度轮询
+	 *   20×100ms、写组每步 20ms），期间链路可能掉过、BAR0 页可能已被撤销。
+	 *   卡不在了还去 readl(bar+0x8C040) 会 page fault → Oops（实测踩过）。
+	 *   参考项目铁律：掉卡后读 BAR0 会挂死，读之前必须先确认卡还在。
+	 */
+	if (!dev_alive()) {
+		pr_warn("p104_pcie_unlock: [width] arm 前活体检查失败（卡不在总线上）—— 跳过宽度 arm\n");
+		return false;
+	}
+
+	/* 已 arm 且已生效就不重复写（此时 bar 已由活体检查保证可读） */
 	mw = lncap_maxwidth(gpu);
 	if (mw == 16 && (readl(bar + OFF_LINKCFG0) & WIDTH_ARM)) {
 		pr_info("p104_pcie_unlock: [width] 宽度声明 x16 已是生效状态（LnkCap maxwidth=x16）\n");
@@ -1204,8 +1215,9 @@ static void guard_fn(struct work_struct *w)
 
 	/* ①b 声明在、开了 width_x16、但宽度声明 bit31 被驱动改回 → 重新 arm。
 	 * ★ 只在链路已是 Gen2 时做（width_arm 的前置）。硬件原生支持 16 lane 时
-	 *   这里会把物理宽度重新训回 x16。 */
-	if (width_x16 && decl_ok) {
+	 *   这里会把物理宽度重新训回 x16。
+	 * ★ 读 bar 前先活体检查（掉卡后读 BAR0 会 page fault → Oops，实测踩过）。 */
+	if (width_x16 && decl_ok && dev_alive()) {
 		u16 wst = 0;
 
 		if (!pcie_capability_read_word(gpu, PCI_EXP_LNKSTA, &wst) &&
