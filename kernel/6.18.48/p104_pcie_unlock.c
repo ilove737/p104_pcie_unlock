@@ -634,6 +634,9 @@ static int lncap_maxwidth(struct pci_dev *gpu)
 	return (int)((lc >> 4) & 0x3Fu);
 }
 
+/* 前向声明：width_arm 成功后会调用 width_retrain（定义在其后） */
+static void width_retrain(struct pci_dev *gpu);
+
 /*
  * 宽度声明 x16：arm 0x8C040 bit31，等 LnkCap maxwidth 变 16。
  * ★ 只在 Gen2 已达成后调用（参考项目 width_arm 的前置）。失败则整字回退安全值。
@@ -664,6 +667,8 @@ static bool width_arm(struct pci_dev *gpu, void __iomem *bar)
 			cnt_width_arm_ok++;
 			pr_info("p104_pcie_unlock: [width] ★ 宽度声明 x16 已生效（LnkCap maxwidth=x16，第 %d 次轮询）\n",
 				i + 1);
+			/* 声明已 x16 → 两端 retrain，尝试让物理宽度也到 x16（长 shot） */
+			width_retrain(gpu);
 			return true;
 		}
 	}
@@ -675,6 +680,60 @@ fail:
 		mw < 0 ? 0 : mw, LINKCFG0_SAFE);
 	rmw_reg(bar, OFF_LINKCFG0, 0xFFFFFFFFu, LINKCFG0_SAFE, "width-回退");
 	return false;
+}
+
+/*
+ * 宽度专用 retrain：arm 宽度声明后，对【两端】（端点 + 根端口）触发 LnkCtl.bit5 retrain。
+ *
+ * 目的：声明已改成 x16，让链路重新协商 lane 数。
+ * ★ 诚实预期：PCIe 的 lane 数只在 LTSSM 的 Detect 态协商，而标准 retrain（bit5）只进
+ *   Recovery、不回 Detect —— 所以这一步大概率【只改声明、不改物理宽度】（参考项目
+ *   docs/09 穷举实测的结论）。这是软件侧最后一根稻草，长 shot，但无害（就是一次 retrain）。
+ *   真要物理 x16 得让链路重走 Detect 且不掉卡 —— 目前无已知安全的软件手段。
+ */
+static void width_retrain(struct pci_dev *gpu)
+{
+	struct pci_dev *up;
+	u16 st = 0;
+
+	/* 端点 retrain */
+	if (!pcie_capability_read_word(gpu, PCI_EXP_LNKCTL, &st)) {
+		pcie_capability_write_word(gpu, PCI_EXP_LNKCTL, st | PCI_EXP_LNKCTL_RL);
+		pr_info("p104_pcie_unlock: [width] 端点 retrain（LnkCtl=%04x）\n", st | PCI_EXP_LNKCTL_RL);
+	}
+
+	/* 根端口 retrain */
+	up = pci_upstream_bridge(gpu);
+	if (up && !pcie_capability_read_word(up, PCI_EXP_LNKCTL, &st)) {
+		pcie_capability_write_word(up, PCI_EXP_LNKCTL, st | PCI_EXP_LNKCTL_RL);
+		pr_info("p104_pcie_unlock: [width] 根端口 retrain（LnkCtl=%04x）\n", st | PCI_EXP_LNKCTL_RL);
+	}
+
+	/* 等物理宽度有没有变成 x16（最多 2s） */
+	{
+		int mw = -1;
+		int i;
+
+		for (i = 0; i < 20; i++) {
+			msleep(100);
+			mw = lncap_maxwidth(gpu);
+			/* 真正的判据是 LNKSTA 的当前宽度，不是 LnkCap 声明 */
+			{
+				u16 lst = 0;
+
+				if (!pcie_capability_read_word(gpu, PCI_EXP_LNKSTA, &lst)) {
+					int curw = (lst >> 4) & 0x3F;
+
+					if (curw == 16) {
+						pr_info("p104_pcie_unlock: [width] ★★ 物理宽度到 x16 了！（LnkSta=%04x，第 %d 次轮询）—— 硬件确实支持\n",
+							lst, i + 1);
+						return;
+					}
+				}
+			}
+		}
+		pr_info("p104_pcie_unlock: [width] retrain 后物理宽度仍非 x16（当前 LNKSTA 宽度位见上）—— 声明层 x16 保留，物理 x4 来自 strap/Detect（软件无解）\n");
+	}
 }
 
 /* 只看 LNKSTA[3:0]。铁律 1：nvidia-smi 的 PCIe 字段是驱动缓存，不可信 */
