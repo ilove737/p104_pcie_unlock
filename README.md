@@ -247,12 +247,14 @@ kprobe 语义这一层跨版本是稳的：`v6.1`、`v6.17`、`v6.18` 的 `arch/
 
 - **Gen3（8.0 GT/s）**：见上一表第二行。要 ~3.1 GB/s 以上只能换卡 —— 同核心 GP104 的
   GTX 1070/1080 出厂就是 Gen3 x16 ≈ 12 GB/s。
-- **x4 → x16**：规范层面就没有入口 —— PCIe 的 `LNKCTL2` 里只有 TLS（目标速率），
-  **没有「目标宽度」这个字段**；宽度是 LTSSM 按两端声明训练出来的，允许自主降宽、
-  **从不允许升过声明上限**。BAR0 的 `PSTRAPS`（`0x101000`）里 15 个文档化字段没有任何
-  lane/width 字段；参考项目在同类矿卡上读到的 `LANE_DIS` 熔丝是 0 ⇒ 宽度不是被熔丝关掉的。
-  ⇒ **没有该卡的点位图或实物对照、证明存在「已走线但没接通的差分对」，就别动烙铁**
-  （参考项目原话：为宽度补电容收益为 0）。要 x16 的带宽，换卡比焊卡靠谱。
+- **x4 → x16**：**本工程当前的 retrain 做不到**。PCIe 规范里 `LNKCTL2` 只有 TLS（目标速率），
+  **没有「目标宽度」字段**；宽度是 LTSSM 按两端声明训练出来的，允许自主降宽、**从不允许升过声明上限**。
+  而且关键：**lane 数只在 LTSSM 的 `Detect` 态协商**，本工程的 retrain（写 `LnkCtl.bit5`）
+  **只进 `Recovery`、不进 `Detect`** —— 所以补了电容也数不到那 16 条 lane。
+  v1 项目当年判「补电容收益为 0」的前提是**板子 lane4–15 物理不存在**（`0x8C080` 恒 `0x0404`），
+  **而本机这张卡已经把耦合电容补上了**（lane4–15 电气接通），前提变了 ⇒
+  能不能真到物理 x16，取决于**有没有办法让链路重走一次 `Detect`**。具体做法见
+  下面「物理 x16：补电容后用 reset 让链路重走 Detect」。⚠️ 该路径**尚未在本机验证成功**。
 - **NVENC / NVDEC**：主机侧没有入口（参考项目排查结论）。
 - **频率、功耗、显存时序**：这个工程一概不碰。P1XX「帧率卡 ~40fps、功耗上不去」是
   **另一个问题**（驱动每批次写 `method 0x3998 = 0xF0`，约 218 µs 空转），见「相关项目」。
@@ -330,7 +332,73 @@ sudo rmmod p104_pcie_unlock
 
 ---
 
-## 参数（`insmod p104_pcie_unlock.ko 参数=值`；加载之后经 `/sys/module/p104_pcie_unlock/parameters/` 改，见下）
+## 物理 x16：补电容后用 reset 让链路重走 Detect（实验，⚠️ 尚未验证成功）
+
+> 适用前提：**本机这张卡已经把 PCIe 耦合电容补上了**（lane4–15 电气接通）。
+> 没补电容的卡本节无效 —— 那种情况 `0x8C080`（PHY 看到的当前宽度）恒 `0x0404`，
+> 重走多少次 Detect 都还是 x4（v1 项目「补电容收益为 0」的实测前提就是板级没有那 12 条 lane）。
+
+### 为什么要这一步
+
+PCIe 的**lane 数只在 LTSSM 的 `Detect` 态协商**。本工程（和 v3 参考）的 retrain 写的是
+`LnkCtl.bit5`（Retrain 位），**只让链路进 `Recovery`、不进 `Detect`** —— 所以即使
+`LNKCAP` 声明已经 arm 成 x16、电容也补好了，标准 retrain 也**不会去重新数那 16 条 lane**，
+`LnkSta` 仍停在 `Width x4 (downgraded)`。要物理 x16，必须让链路**真正重走一次 Detect**。
+
+### Linux 上怎么强制重走 Detect = 对端点做一次 bus reset
+
+bus reset（= 对端点的**父桥**发 **Secondary Bus Reset / 热复位**）会把下游链路拉掉再回来，
+重新进 Detect 协商速率与宽度。本机 sysfs 实测的 reset 能力：
+
+| 设备 | `reset_method` | 是不是要的 |
+|---|---|---|
+| 端点 `0000:05:00.0` | **`bus`** | ✅ 对端点写 `reset` → 经父根端口 `00:02.0` 发 SBR → 触发下游重走 Detect |
+| 根端口 `00:02.0` | `pm`（D3hot→D0） | ❌ 只复位根端口自己，不是我们要的下游重训 |
+
+⇒ **要 reset 的是端点 `0000:05:00.0`，不是根端口。**
+
+### 步骤
+
+```bash
+# 0) GPU 必须空闲（reset 会瞬时断链，CUDA 进程在跑会炸）
+fuser -v /dev/nvidia*            # 应无输出
+
+# 1) 先加载模块把【声明】arm 成 x16（width_x16=1 会写 0x8C040 bit31 → LNKCAP maxwidth=16）
+sudo insmod build/p104_pcie_unlock.ko width_x16=1
+sudo dmesg | grep p104_pcie_unlock | grep -i width     # 应见「宽度声明 x16 已生效」
+
+# 2) ★ 触发一次 bus reset = 强制重走 Detect（会短暂掉链，模块的 probe hook 会重新 arm Gen2+宽度）
+echo 1 | sudo tee /sys/bus/pci/devices/0000:05:00.0/reset
+
+# 3) 看物理宽度到底变没变 x16（判据只看 LNKSTA 宽度，不看声明）
+sudo lspci -s 05:00.0 -vv | grep -i 'LnkSta'
+```
+
+**判据（铁律，同「判据」节：声明、`nvidia-smi`、GPU-Z 都不可信）**：
+
+- `LnkSta: ... Width x16` → **物理 x16 达成**（补电容 + 重走 Detect 这条路成立）。最硬的证据是
+  跑 `./build/bwtest2 512 15` 的 `pinned`：真 x16 Gen2 应 ≈ **6 GB/s**（x4 Gen2 只有 ≈1.55 GB/s）。
+- `LnkSta: ... Width x4 (downgraded)` → 还是 x4。说明这次没触发到 Detect、或补的电容还没让
+  PHY 检到 lane4–15（`0x8C080` 仍 `0x0404`，可能还得撕金手指胶带把那几条 lane 露出来）。
+
+### 安全警告（这一条比模块本身的纪律更硬）
+
+- **NVIDIA 驱动还挂在 GPU 上时做 bus reset，驱动很可能报错 / 链路重连失败**，恢复手段是把
+  nvidia `unbind`/`bind` 一遍，或**整机重启**才能恢复正常。所以：**留一个能登录的控制台/TTY**，
+  别在远程、别人在用的机器上盲做。
+- 万一 reset 后卡从总线消失（掉卡）：按参考项目的恢复法 —— **关机、拔供电等 30 秒（AC 断电）再开机**，
+  不要反复软复位。
+- 想降低驱动纠缠：可先把 nvidia 从设备上解绑再 reset（`echo 0000:05:00.0 | sudo tee
+  /sys/bus/pci/drivers/nvidia/unbind`，reset，再 `.../bind`）—— 但这是更激进的路线，自己权衡。
+
+### 还没做 / 风险
+
+- **这条 bus-reset 路径本仓库没有实测成功过**，只核实了「端点 reset_method=bus、能发 SBR」这一层。
+- 模块**不在内核态主动发 SBR**：驱动挂着的 GPU 上从内核发 SBR 风险最高（可能只能硬重启恢复），
+  所以这一步放在 user space 手做。若实测有效，再考虑做成模块的可选 `width_sbr`（默认 0）自动化。
+
+---
+
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
@@ -352,9 +420,14 @@ sudo rmmod p104_pcie_unlock
 | `allow_busy_retrain` | 1 | ★ GPU 正被占用时是否也允许重训 —— 见「占用时的重训」 |
 | `log_first` | 5 | 前 N 次拦截打日志 |
 | `stats_every_secs` | **0** | 默认**不**打周期统计（只留事件日志）。想每 N 秒看一行 `[统计]` 就写个正数：`echo 30 | sudo tee /sys/module/p104_pcie_unlock/parameters/stats_every_secs`，下一轮守卫即生效（运行中改也有效） |
+| `width_x16` | **0** | 1=Gen2 达成后 arm `0x8C040` bit31 把**声明**改成 x16，并对两端做一次**物理宽度 retrain**。⚠️ 声明 arm 会成，但物理宽度还受「只在 Detect 协商」限制（bit5 retrain 只进 Recovery）—— 见「物理 x16」节。失败会**整字回退** `0x8C040=0x20085800`，不影响 Gen2 |
+| `width_retrain_max_fail` | 2 | 物理宽度 retrain 连续几次训不到 x16 就**本次加载内放弃**（判定板级没有 16 lane、停止无谓重训）。`0`=永不放弃。手动重试：`echo 0 \| sudo tee /sys/module/p104_pcie_unlock/parameters/width_retrain_streak` |
 
 只读计数器：`cnt_calls` `cnt_blocked` `cnt_upgraded` `cnt_pushes` `cnt_retrains`
-`cnt_speed_backs` `cnt_scan_faults`；定位结果：`res_lea` `res_cmp` `res_ret`。
+`cnt_speed_backs` `cnt_scan_faults` `cnt_decl_replays`
+`cnt_width_arm_ok` `cnt_width_arm_fail` `cnt_width_retrain_ok` `cnt_width_retrain_fail`；
+定位结果：`res_lea` `res_cmp` `res_ret`。（`cnt_width_retrain_fail` 涨到 `width_retrain_max_fail`
+后 `width_retrain_streak` 会触发放弃 —— 这**只**表示物理 retrain 停了，Gen2 与 x16 声明不受影响。）
 
 `cnt_blocked` 是唯一能证明「拦下了」的数字。**判据是寄存器，不是计数器。**
 
