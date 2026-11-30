@@ -260,7 +260,7 @@ MODULE_PARM_DESC(stats_every_secs,
 		 "每 N 秒打一行 [统计]，默认 0=不打；运行时写这个参数下一轮守卫即生效");
 static bool width_x16;			/* Gen2 达成后 arm 宽度声明 x16（默认关） */
 MODULE_PARM_DESC(width_x16,
-		 "1=Gen2 达成后 arm 0x8C040 bit31 宽度声明 x16（默认 0=不动宽度）；需硬件原生支持 16 lane 才可能物理 x16");
+		 "1=Gen2 达成后 arm 0x8C040 bit31 宽度声明 x16，并对两端做物理宽度 retrain（默认 0=不动宽度）；物理能否到 x16 取决于是否确有 16 lane/已补耦合电容");
 
 /* 定位结果（insmod 后可从 /sys/module/p104_pcie_unlock/parameters/ 读出来核对） */
 static unsigned long res_lea, res_cmp, res_ret;
@@ -270,6 +270,14 @@ static unsigned int cnt_calls, cnt_blocked, cnt_upgraded;
 static unsigned int cnt_pushes, cnt_retrains, cnt_scan_faults;
 static unsigned int cnt_decl_replays;		/* 守卫检测到声明丢失后重放 live 写组的次数 */
 static unsigned int cnt_width_arm_ok, cnt_width_arm_fail;	/* 宽度声明 x16 成功/回退次数 */
+static unsigned int cnt_width_retrain_ok, cnt_width_retrain_fail;	/* 物理宽度 retrain 成功/失败次数 */
+/* 仿 v1.2 的 MAX_PHYSICAL_RETRAIN_FAILS：连续这么多次 retrain 未达 x16，
+ * 判定本机未补 AC 耦合电容（物理就是 x4），本次加载内停止物理宽度 retrain，
+ * 避免对无电容卡做无意义且带风险的反复重训。成功一次则清零。 */
+static int width_retrain_max_fail = 2;
+static unsigned int width_retrain_streak;	/* 当前连续失败次数 */
+static bool width_retrain_giveup;		/* 已达阈值 → 放弃物理 retrain */
+static unsigned long jif_width_retrain_last;	/* 上次 retrain 的时刻（≥3s 防抖） */
 
 module_param(gate_mode, int, 0444);
 module_param(push_at_load, int, 0444);
@@ -302,6 +310,14 @@ module_param(cnt_scan_faults, uint, 0444);
 module_param(cnt_decl_replays, uint, 0444);
 module_param(cnt_width_arm_ok, uint, 0444);
 module_param(cnt_width_arm_fail, uint, 0444);
+module_param(cnt_width_retrain_ok, uint, 0444);
+module_param(cnt_width_retrain_fail, uint, 0444);
+module_param(width_retrain_max_fail, int, 0644);
+MODULE_PARM_DESC(width_retrain_max_fail,
+		 "物理宽度 retrain 连续失败达此数即判定本机未补电容、本次加载内停止 retrain（默认 2；0=永不放弃，一直重训）");
+static int width_retrain_streak_show_set(const char *val, const struct kernel_param *kp);
+module_param_call(width_retrain_streak, width_retrain_streak_show_set, param_get_uint, &width_retrain_streak, 0644);
+MODULE_PARM_DESC(width_retrain_streak, "当前物理 retrain 连续失败数；写 0 可手动重置放弃状态重试");
 
 /* 内部状态 */
 static unsigned int tgt_ids[8];
@@ -694,56 +710,124 @@ fail:
 }
 
 /*
- * 宽度专用 retrain：arm 宽度声明后，对【两端】（端点 + 根端口）触发 LnkCtl.bit5 retrain。
+ * 物理宽度 retrain 的"连续失败到阈值即放弃"开关的写处理：
+ *   读 = 显示当前连续失败次数；写 0 = 清零并解除放弃（允许重新尝试物理 retrain）。
+ *   （仿 v1.2「本进程内停止 retrain，重启进程/手动重置可重试」的语义）
+ */
+static int width_retrain_streak_show_set(const char *val, const struct kernel_param *kp)
+{
+	int ret = param_set_uint(val, kp);	/* 写入 &width_retrain_streak */
+
+	if (ret)
+		return ret;
+	if (width_retrain_streak == 0)
+		width_retrain_giveup = false;	/* 重置 → 重新允许物理 retrain */
+	return 0;
+}
+
+/*
+ * 物理宽度 retrain（仿 v1.2 的 WidthRetrainOnce）：宽度声明 arm 成 x16 之后，
+ * 对【两端】先写 LNKCTL2 目标速率=5GT/s，再写 LNKCTL.bit5 触发 retrain，然后
+ * 轮询 LNKSTA 的【当前宽度】是否变 x16。
  *
- * 目的：声明已改成 x16，让链路重新协商 lane 数。
- * ★ 诚实预期：PCIe 的 lane 数只在 LTSSM 的 Detect 态协商，而标准 retrain（bit5）只进
- *   Recovery、不回 Detect —— 所以这一步大概率【只改声明、不改物理宽度】（参考项目
- *   docs/09 穷举实测的结论）。这是软件侧最后一根稻草，长 shot，但无害（就是一次 retrain）。
- *   真要物理 x16 得让链路重走 Detect 且不掉卡 —— 目前无已知安全的软件手段。
+ * 为什么需要它：arm 只改「声明的最大宽度」(LnkCap)，链路不会自己重新协商 lane ——
+ *   补了 AC 耦合电容（物理真有 16 lane）的机器，也要靠这一次 retrain 才可能训到 x16。
+ *
+ * 判据只看 LNKSTA 当前宽度 bits[9:4]==16（铁律：声明、nvidia-smi、GPU-Z 都不可信）。
+ *
+ * 安全语义（与 v1.2 对齐）：
+ *   - 只有当前确实是 Gen2 才做；retrain 途中掉回 Gen1 → 立即停止本轮、交守卫恢复；
+ *   - 连续 width_retrain_max_fail 次训不到 x16 → 判定本机无物理 16 lane（未补电容），
+ *     本次加载内放弃物理 retrain，不再反复做（省得对 x4 卡无意义地反复重训）；
+ *     成功一次自动清零、解除放弃；也可 echo 0 > .../width_retrain_streak 手动重试。
+ *   - ≥3s 防抖：back-to-back 的 arm 不叠加多次 retrain。
+ *   - 物理没训到 x16 绝不影响 Gen2（retrain 只动 LNKCTL/LNKCTL2，不碰 0x8C040）。
+ *
+ * ★ 诚实预期：PCIe 的 lane 数只在 LTSSM 的 Detect 态协商，而标准 retrain(bit5) 只进
+ *   Recovery 不回 Detect —— 所以【无电容】的卡 retrain 后仍回 x4（参考项目 v1 报告
+ *   第 6 节：宽度声明就是 4、且对主机只读，x16 只是声明层）。这是长 shot，但无害。
  */
 static void width_retrain(struct pci_dev *gpu)
 {
 	struct pci_dev *up;
 	u16 st = 0;
+	int i;
 
-	/* 端点 retrain */
-	if (!pcie_capability_read_word(gpu, PCI_EXP_LNKCTL, &st)) {
-		pcie_capability_write_word(gpu, PCI_EXP_LNKCTL, st | PCI_EXP_LNKCTL_RL);
-		pr_info("p104_pcie_unlock: [width] 端点 retrain（LnkCtl=%04x）\n", st | PCI_EXP_LNKCTL_RL);
-	}
+	/* 已放弃（连续失败到阈值）就不再动，除非手动重置 */
+	if (width_retrain_giveup)
+		return;
 
-	/* 根端口 retrain */
-	up = pci_upstream_bridge(gpu);
-	if (up && !pcie_capability_read_word(up, PCI_EXP_LNKCTL, &st)) {
-		pcie_capability_write_word(up, PCI_EXP_LNKCTL, st | PCI_EXP_LNKCTL_RL);
-		pr_info("p104_pcie_unlock: [width] 根端口 retrain（LnkCtl=%04x）\n", st | PCI_EXP_LNKCTL_RL);
-	}
+	/* 只有当前真是 Gen2 才做：读一次 LNKSTA，既判速度也复用宽度 */
+	if (pcie_capability_read_word(gpu, PCI_EXP_LNKSTA, &st))
+		return;
+	if ((st & PCI_EXP_LNKSTA_CLS) < PCI_EXP_LNKSTA_CLS_5_0GB)
+		return;
 
-	/* 等物理宽度有没有变成 x16（最多 2s） */
+	/* ≥3s 防抖 */
+	if (jif_width_retrain_last &&
+	    time_before(jiffies, jif_width_retrain_last + msecs_to_jiffies(3000)))
+		return;
+	jif_width_retrain_last = jiffies;
+
+	pr_info("p104_pcie_unlock: [width] 物理宽度 retrain：两端 TLS=5GT/s + retrain（已连续失败 %u/%d），看物理能否训到 x16\n",
+		width_retrain_streak,
+		width_retrain_max_fail > 0 ? width_retrain_max_fail : -1);
+
+	/* 两端 LNKCTL2 目标速率=5GT/s（已是则不重复写）*/
 	{
-		int mw = -1;
-		int i;
+		u16 want = (st & ~PCI_EXP_LNKCTL2_TLS) | PCI_EXP_LNKCTL2_TLS_5_0GT;
 
-		for (i = 0; i < 20; i++) {
-			msleep(100);
-			mw = lncap_maxwidth(gpu);
-			/* 真正的判据是 LNKSTA 的当前宽度，不是 LnkCap 声明 */
-			{
-				u16 lst = 0;
+		if (want != st)
+			pcie_capability_write_word(gpu, PCI_EXP_LNKCTL2, want);
+	}
+	up = pci_upstream_bridge(gpu);
+	if (up && !pcie_capability_read_word(up, PCI_EXP_LNKCTL2, &st)) {
+		u16 want = (st & ~PCI_EXP_LNKCTL2_TLS) | PCI_EXP_LNKCTL2_TLS_5_0GT;
 
-				if (!pcie_capability_read_word(gpu, PCI_EXP_LNKSTA, &lst)) {
-					int curw = (lst >> 4) & 0x3F;
+		if (want != st)
+			pcie_capability_write_word(up, PCI_EXP_LNKCTL2, want);
+	}
 
-					if (curw == 16) {
-						pr_info("p104_pcie_unlock: [width] ★★ 物理宽度到 x16 了！（LnkSta=%04x，第 %d 次轮询）—— 硬件确实支持\n",
-							lst, i + 1);
-						return;
-					}
-				}
-			}
+	/* 两端 retrain */
+	if (!pcie_capability_read_word(gpu, PCI_EXP_LNKCTL, &st))
+		pcie_capability_write_word(gpu, PCI_EXP_LNKCTL, st | PCI_EXP_LNKCTL_RL);
+	if (up && !pcie_capability_read_word(up, PCI_EXP_LNKCTL, &st))
+		pcie_capability_write_word(up, PCI_EXP_LNKCTL, st | PCI_EXP_LNKCTL_RL);
+
+	/* 轮询最多 2s：判据 = LNKSTA 当前宽度 [9:4]==16；掉回 Gen1 则停止本轮 */
+	for (i = 0; i < 20; i++) {
+		msleep(100);
+		if (pcie_capability_read_word(gpu, PCI_EXP_LNKSTA, &st)) {
+			pr_warn("p104_pcie_unlock: [width] retrain 后读 LNKSTA 失败（链路可能已掉）—— 停止本轮，交守卫处理\n");
+			goto retrain_failed;
 		}
-		pr_info("p104_pcie_unlock: [width] retrain 后物理宽度仍非 x16（当前 LNKSTA 宽度位见上）—— 声明层 x16 保留，物理 x4 来自 strap/Detect（软件无解）\n");
+		if ((st & PCI_EXP_LNKSTA_CLS) < PCI_EXP_LNKSTA_CLS_5_0GB) {
+			pr_info("p104_pcie_unlock: [width] retrain 期间速度掉回 Gen1（LNKSTA=%04x）—— 停止本轮，交守卫恢复 Gen2\n",
+				st);
+			goto retrain_failed;
+		}
+		if (((st >> 4) & 0x3F) == 16) {
+			cnt_width_retrain_ok++;
+			width_retrain_streak = 0;
+			width_retrain_giveup = false;
+			pr_info("p104_pcie_unlock: [width] ★★ 物理宽度已训到 x16！（LNKSTA=%04x，第 %d 次轮询）—— 本机确有 16 lane，带宽应≈6 GB/s\n",
+				st, i + 1);
+			return;
+		}
+	}
+
+	/* 2s 到仍未到 x16 */
+	pr_info("p104_pcie_unlock: [width] retrain 后物理宽度仍未到 x16（LNKSTA=%04x，宽度 x%d）—— 无电容的卡回到 x4 属正常，Gen2 不受影响\n",
+		st, (st >> 4) & 0x3F);
+
+retrain_failed:
+	cnt_width_retrain_fail++;
+	width_retrain_streak++;
+	if (width_retrain_max_fail > 0 &&
+	    width_retrain_streak >= (unsigned int)width_retrain_max_fail) {
+		width_retrain_giveup = true;
+		pr_info("p104_pcie_unlock: [width] 连续 %u 次未训到 x16 → 判定本机无物理 16 lane（未补电容），本次加载内停止物理 retrain（重试：echo 0 > /sys/module/%s/parameters/width_retrain_streak）\n",
+			width_retrain_streak, THIS_MODULE->name);
 	}
 }
 
@@ -1184,9 +1268,11 @@ static void guard_fn(struct work_struct *w)
 		(stats_every_secs * 1000) / guard_period_ms : 0;
 	guard_ticks++;
 	if (guard_stats_rounds > 0 && (guard_ticks % guard_stats_rounds) == 0)
-		pr_info("p104_pcie_unlock: [统计] 白名单调用 %u / 拦下 %u / 推送 %u / 重训 %u / 重放声明 %u / 宽度x16 成功 %u 失败 %u\n",
+		pr_info("p104_pcie_unlock: [统计] 白名单调用 %u / 拦下 %u / 推送 %u / 重训 %u / 重放声明 %u / 宽度x16 声明 成功 %u 失败 %u / 物理retrain 成功 %u 失败 %u%s\n",
 			cnt_calls, cnt_blocked, cnt_pushes, cnt_retrains, cnt_decl_replays,
-			cnt_width_arm_ok, cnt_width_arm_fail);
+			cnt_width_arm_ok, cnt_width_arm_fail,
+			cnt_width_retrain_ok, cnt_width_retrain_fail,
+			width_retrain_giveup ? "（物理 retrain 已放弃：疑似未补电容）" : "");
 
 	gpu = find_target(false);
 	if (!gpu)
@@ -1619,7 +1705,7 @@ static int __init p104_pcie_unlock_init(void)
 		nvidia_present() ? "已加载" : "还没加载，加载时会自动挂");
 
 	pr_info("p104_pcie_unlock: 就绪。判据只看 LNKSTA —— nvidia-smi 的 PCIe 字段是驱动缓存\n");
-	pr_info("p104_pcie_unlock: 运行时数字：cat /sys/module/%s/parameters/{res_lea,res_cmp,res_ret,cnt_calls,cnt_blocked,cnt_pushes,cnt_retrains,cnt_decl_replays,cnt_width_arm_ok,cnt_width_arm_fail}\n",
+	pr_info("p104_pcie_unlock: 运行时数字：cat /sys/module/%s/parameters/{res_lea,res_cmp,res_ret,cnt_calls,cnt_blocked,cnt_pushes,cnt_retrains,cnt_decl_replays,cnt_width_arm_ok,cnt_width_arm_fail,cnt_width_retrain_ok,cnt_width_retrain_fail,width_retrain_streak}\n",
 		KBUILD_MODNAME);
 	pr_info("p104_pcie_unlock: 带宽判据：./build/bwtest2 512 15 | grep pinned"
 		"（Gen2 应约 1.56 / 1.71 GB/s；没编过就先 bash build.sh）\n");
@@ -1636,9 +1722,11 @@ static void __exit p104_pcie_unlock_exit(void)
 		pci_dev_put(target_dev);
 		target_dev = NULL;
 	}
-	pr_info("p104_pcie_unlock: 已卸载：白名单调用 %u / 拦下 %u / 推送 %u / 重训 %u / 重放声明 %u / 宽度x16 成功 %u 失败 %u\n",
+	pr_info("p104_pcie_unlock: 已卸载：白名单调用 %u / 拦下 %u / 推送 %u / 重训 %u / 重放声明 %u / 宽度x16 声明 成功 %u 失败 %u / 物理retrain 成功 %u 失败 %u%s\n",
 		cnt_calls, cnt_blocked, cnt_pushes, cnt_retrains, cnt_decl_replays,
-		cnt_width_arm_ok, cnt_width_arm_fail);
+		cnt_width_arm_ok, cnt_width_arm_fail,
+		cnt_width_retrain_ok, cnt_width_retrain_fail,
+		width_retrain_giveup ? "（物理 retrain 已放弃：疑似未补电容）" : "");
 	pr_info("p104_pcie_unlock: 卸载后驱动会重新在每次 cuInit 把链路降回 Gen1（文件里的 2 字节补丁不受影响）\n");
 }
 
